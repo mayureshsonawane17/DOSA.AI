@@ -83,7 +83,7 @@ app.post('/api/chat', async (req, res) => {
 
     // Invoke Anthropic Claude API
     const response = await anthropic.messages.create({
-      model: 'claude-3-5-sonnet-20241022',
+      model: 'claude-sonnet-5-5',
       max_tokens: 1000,
       system: systemPrompt,
       messages: messages.map(m => ({
@@ -156,7 +156,7 @@ app.post('/api/vision', upload.single('image'), async (req, res) => {
     }`;
 
     const response = await anthropic.messages.create({
-      model: 'claude-3-5-sonnet-20241022',
+      model: 'claude-sonnet-5-5',
       max_tokens: 1200,
       messages: [
         {
@@ -426,7 +426,11 @@ app.get('*', (req, res, next) => {
   res.sendFile(indexPath);
 });
 
-// Start Server
-app.listen(PORT, () => {
-  console.log(`🚀 DOSA AI Server running on http://localhost:${PORT}`);
-});
+// Start Server (only when run directly; Vercel imports the app instead)
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log('DOSA AI Server running on http://localhost:' + PORT);
+  });
+}
+
+module.exports = app;
