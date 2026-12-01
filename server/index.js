@@ -2,8 +2,11 @@
  * DOSA AI Express Server
  * Author: Mayuresh
  *
- * Backend handling AI proxying (Anthropic Claude), Image analysis (Vision),
- * Real image search (Wikimedia / Permitted APIs), and Nutrition calculation.
+ * Unified single-server backend handling:
+ * - Anthropic Claude AI chat (standard & SSE streaming)
+ * - Dosa Vision food photo analysis
+ * - Real Wikimedia Commons dosa image search
+ * - Serving the built React frontend (client/dist)
  */
 
 const express = require('express');
@@ -11,105 +14,194 @@ const cors = require('cors');
 const dotenv = require('dotenv');
 const multer = require('multer');
 const path = require('path');
+const fs = require('fs');
 const axios = require('axios');
 const { Anthropic } = require('@anthropic-ai/sdk');
+const { buildSystemPrompt, matchSecretEasterEgg } = require('./services/dosaKnowledge');
 
 dotenv.config();
+dotenv.config({ path: path.join(__dirname, '../.env') });
 
 const app = express();
 const PORT = process.env.PORT || 3001;
+const CLAUDE_MODEL = process.env.ANTHROPIC_MODEL || 'claude-3-5-sonnet-20241022';
 
 // Middleware
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
-// Multer storage in-memory for secure food photo vision analysis
-const storage = multer.memoryStorage();
+// Multer in-memory storage for food photo vision analysis (max 5MB, images only)
 const upload = multer({
-  storage,
-  limits: { fileSize: 5 * 1024 * 1024 }, // 5MB limit
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
-    if (file.mimetype.startsWith('image/')) {
+    if (file.mimetype && file.mimetype.startsWith('image/')) {
       cb(null, true);
     } else {
-      cb(new Error('Only image files are allowed!'), false);
+      cb(new Error('Only image files are allowed (JPEG, PNG, WebP, GIF).'), false);
     }
   }
 });
 
-// Initialize Anthropic Client safely
+// Initialize Anthropic client only when a real key is provided
+function getConfiguredApiKey() {
+  const key = (process.env.ANTHROPIC_API_KEY || '').trim();
+  if (!key || key === 'your_key_here' || key === 'your_anthropic_api_key_here') {
+    return null;
+  }
+  return key;
+}
+
+const apiKey = getConfiguredApiKey();
 let anthropic = null;
-if (process.env.ANTHROPIC_API_KEY) {
-  anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+if (apiKey) {
+  anthropic = new Anthropic({ apiKey });
 } else {
-  console.warn('⚠️ WARNING: ANTHROPIC_API_KEY is not set. AI features will run in fallback simulation mode.');
+  console.warn('⚠️  ANTHROPIC_API_KEY is not configured. Live Claude Chat and Dosa Vision will return configuration errors until set.');
+}
+
+function buildMissingKeyPayload(featureName) {
+  return {
+    error: `Anthropic API key is not configured for ${featureName}.`,
+    code: 'MISSING_API_KEY',
+    requiredEnvVar: 'ANTHROPIC_API_KEY',
+    instructions: 'Add ANTHROPIC_API_KEY=sk-ant-... to .env or server/.env and restart the server.',
+    hasApiKey: false
+  };
+}
+
+function stripHtmlTags(str = '') {
+  return String(str).replace(/<[^>]*>?/gm, '').replace(/\s+/g, ' ').trim();
 }
 
 // ----------------------------------------------------------------------------
 // 1. HEALTH CHECK & SYSTEM STATUS
 // ----------------------------------------------------------------------------
 app.get('/api/status', (req, res) => {
+  const configured = Boolean(anthropic);
   res.json({
     status: 'online',
     appName: 'DOSA AI',
     founder: 'Mayuresh',
-    hasApiKey: Boolean(process.env.ANTHROPIC_API_KEY),
+    hasApiKey: configured,
+    model: configured ? CLAUDE_MODEL : null,
+    missingEnvVars: configured ? [] : ['ANTHROPIC_API_KEY'],
     timestamp: new Date().toISOString()
   });
 });
 
 // ----------------------------------------------------------------------------
-// 2. CONVERSATIONAL AI CHAT (Anthropic Claude proxy with Dosa System Prompt)
+// 2. CONVERSATIONAL AI CHAT (Anthropic Claude + SSE Streaming + Secret Commands)
 // ----------------------------------------------------------------------------
 app.post('/api/chat', async (req, res) => {
   try {
-    const { messages, mode = 'adaptive', systemPrompt } = req.body;
+    const { messages, mode = 'adaptive', stream = false } = req.body;
 
-    if (!messages || !Array.isArray(messages)) {
+    if (!messages || !Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({ error: 'Invalid messages array provided.' });
     }
 
-    // Fallback response generator if API Key is not configured
-    if (!anthropic) {
-      const lastMsg = messages[messages.length - 1]?.content || '';
-      const fallbackResponse = generateFallbackChatResponse(lastMsg, mode);
+    const validMode = ['pure', 'hybrid', 'adaptive'].includes(mode) ? mode : 'adaptive';
+    const lastMessage = messages[messages.length - 1]?.content || '';
+
+    // Check hidden Easter Egg commands before requiring external LLM
+    const secretEgg = matchSecretEasterEgg(lastMessage);
+    if (secretEgg) {
+      if (stream) {
+        res.setHeader('Content-Type', 'text/event-stream');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Connection', 'keep-alive');
+        res.write(`data: ${JSON.stringify({ text: secretEgg.response })}\n\n`);
+        res.write(
+          `data: ${JSON.stringify({
+            done: true,
+            easterEgg: {
+              id: secretEgg.id,
+              title: secretEgg.title,
+              mascotMood: secretEgg.mascotMood
+            }
+          })}\n\n`
+        );
+        return res.end();
+      }
+
       return res.json({
-        response: fallbackResponse,
-        fallback: true,
-        note: 'API key not configured. Running in high-fidelity Dosa Engine local simulator mode.'
+        response: secretEgg.response,
+        mode: validMode,
+        easterEgg: {
+          id: secretEgg.id,
+          title: secretEgg.title,
+          mascotMood: secretEgg.mascotMood
+        }
       });
     }
 
-    // Invoke Anthropic Claude API
+    // Do NOT silently fake AI responses when ANTHROPIC_API_KEY is missing
+    if (!anthropic) {
+      return res.status(503).json(buildMissingKeyPayload('AI Chat'));
+    }
+
+    const systemPrompt = buildSystemPrompt(validMode);
+    const formattedMessages = messages.map(m => ({
+      role: m.role === 'assistant' ? 'assistant' : 'user',
+      content: String(m.content || '')
+    }));
+
+    if (stream) {
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+
+      const claudeStream = anthropic.messages.stream({
+        model: CLAUDE_MODEL,
+        max_tokens: 1200,
+        system: systemPrompt,
+        messages: formattedMessages
+      });
+
+      claudeStream.on('text', textChunk => {
+        res.write(`data: ${JSON.stringify({ text: textChunk })}\n\n`);
+      });
+
+      claudeStream.on('error', err => {
+        console.error('Chat Stream Error:', err.message);
+        res.write(`data: ${JSON.stringify({ error: err.message })}\n\n`);
+        res.end();
+      });
+
+      await claudeStream.finalMessage();
+      res.write(`data: ${JSON.stringify({ done: true, mode: validMode })}\n\n`);
+      return res.end();
+    }
+
     const response = await anthropic.messages.create({
-      model: 'claude-sonnet-5-5',
-      max_tokens: 1000,
+      model: CLAUDE_MODEL,
+      max_tokens: 1200,
       system: systemPrompt,
-      messages: messages.map(m => ({
-        role: m.role,
-        content: m.content
-      }))
+      messages: formattedMessages
     });
 
-    const assistantText = response.content[0]?.text || "I'm contemplating dosas right now. Ask me again!";
-
+    const assistantText = response.content[0]?.text || '';
     res.json({
       response: assistantText,
-      fallback: false
+      mode: validMode
     });
-
   } catch (err) {
     console.error('Chat API Error:', err.message);
-    res.status(500).json({
-      error: 'Failed to generate Dosa response.',
-      details: err.message
-    });
+    if (!res.headersSent) {
+      res.status(err.status || 500).json({
+        error: 'Failed to generate AI response.',
+        details: err.message
+      });
+    } else {
+      res.end();
+    }
   }
 });
 
 // ----------------------------------------------------------------------------
-// 3. DOSA VISION - FOOD RECOGNITION & ANALYSIS
+// 3. DOSA VISION - HONEST FOOD RECOGNITION & ANALYSIS
 // ----------------------------------------------------------------------------
 app.post('/api/vision', upload.single('image'), async (req, res) => {
   try {
@@ -117,46 +209,42 @@ app.post('/api/vision', upload.single('image'), async (req, res) => {
       return res.status(400).json({ error: 'No image file uploaded.' });
     }
 
-    const imageBuffer = req.file.buffer;
-    const base64Image = imageBuffer.toString('base64');
-    const mimeType = req.file.mimetype;
-
     if (!anthropic) {
-      // Return high-quality mock analysis if API key isn't provided
-      const mockResult = generateMockVisionAnalysis(mimeType);
-      return res.json({
-        ...mockResult,
-        fallback: true,
-        note: 'API Key missing. Serving intelligent simulated food vision analysis.'
-      });
+      return res.status(503).json(buildMissingKeyPayload('Dosa Vision'));
     }
 
-    const visionPrompt = `Analyze this food image. Provide a JSON response (strictly valid JSON, no markdown code blocks) with the following exact keys:
-    {
-      "detectedDish": "Name of the dish",
-      "isDosa": true/false,
-      "dosaVariety": "Variety if dosa, or null",
-      "hasChutney": true/false,
-      "hasSambar": true/false,
-      "visibleIngredients": ["ingredient 1", "ingredient 2"],
-      "dosaApprovalScore": score from 1 to 100,
-      "tastePotentialScore": score from 1 to 100,
-      "foodBetrayalScore": score from 0 to 100 (high if it is non-dosa or bad dosa),
-      "verdictTitle": "Short witty verdict headline",
-      "dosaAiCommentary": "Humorous, sarcastic, or celebratory Dosa AI review",
-      "upgradeSuggestions": ["suggestion 1", "suggestion 2"],
-      "estimatedNutrition": {
-        "calories": "Estimated total range e.g. 350 - 450 kcal",
-        "carbs": "Estimated grams e.g. 55g",
-        "protein": "Estimated grams e.g. 8g",
-        "fat": "Estimated grams e.g. 14g",
-        "fiber": "Estimated grams e.g. 4g",
-        "disclaimer": "Nutritional values are estimates based on standard recipes."
-      }
-    }`;
+    const base64Image = req.file.buffer.toString('base64');
+    const mimeType = req.file.mimetype;
+
+    const visionPrompt = `Analyze this food photograph honestly and playfully as DOSA AI.
+STRICT HONESTY RULES:
+- Only identify dishes and ingredients that are genuinely visible in the photograph.
+- Express uncertainty clearly when an item, variety, or accompaniment cannot be determined reliably from pixels alone.
+- NEVER claim to taste food through a photograph, and NEVER claim to know hidden ingredients, exact quantities, or unseen cooking methods.
+- Present Dosa Approval Score, Taste Potential Score, and Food Betrayal Score explicitly as lighthearted entertainment/opinion scores, NOT scientific or nutritional measurements.
+
+Return ONLY valid JSON (no markdown code fences) with these exact keys:
+{
+  "detectedDish": "Likely dish name (or 'Unclear / Non-food image' if ambiguous)",
+  "confidenceNote": "Brief note on visual certainty or ambiguity",
+  "isDosa": true or false,
+  "dosaVariety": "Likely dosa variety if identifiable, or null",
+  "hasChutney": true or false,
+  "hasSambar": true or false,
+  "visibleIngredients": ["only clearly visible ingredients/components"],
+  "accompaniments": ["visible sides/chutneys/drinks, or empty array"],
+  "dosaApprovalScore": integer 0-100 (entertainment opinion score),
+  "tastePotentialScore": integer 0-100 (entertainment opinion score),
+  "foodBetrayalScore": integer 0-100 (entertainment opinion score; higher if non-dosa),
+  "verdictTitle": "Short witty headline",
+  "dosaAiCommentary": "Playful, honest Dosa AI commentary grounded only in what is visible",
+  "upgradeSuggestions": ["practical or playful serving suggestions"],
+  "uncertaintyNote": "Clear reminder of what cannot be known from a photo alone (taste, hidden ingredients, exact oil/ghee, fermentation, exact calories)",
+  "scoreDisclaimer": "All scores are subjective entertainment ratings, not scientific measurements."
+}`;
 
     const response = await anthropic.messages.create({
-      model: 'claude-sonnet-5-5',
+      model: CLAUDE_MODEL,
       max_tokens: 1200,
       messages: [
         {
@@ -180,24 +268,30 @@ app.post('/api/vision', upload.single('image'), async (req, res) => {
     });
 
     const text = response.content[0]?.text || '';
-    let parsedData = {};
+    const cleanJson = text.replace(/```json/gi, '').replace(/```/g, '').trim();
+
+    let parsedData;
     try {
-      // Clean JSON if codeblocks were added
-      const cleanJson = text.replace(/```json/g, '').replace(/```/g, '').trim();
       parsedData = JSON.parse(cleanJson);
     } catch (parseErr) {
-      console.warn('Failed to parse Claude JSON output directly, fallback applied.');
-      parsedData = generateMockVisionAnalysis(mimeType);
+      return res.status(502).json({
+        error: 'Vision model returned an unreadable response format. Please try again.',
+        details: parseErr.message
+      });
     }
 
     res.json({
       ...parsedData,
-      fallback: false
+      scoreDisclaimer:
+        parsedData.scoreDisclaimer ||
+        'All scores are subjective entertainment ratings, not scientific measurements.',
+      uncertaintyNote:
+        parsedData.uncertaintyNote ||
+        'Visual inspection cannot measure taste, hidden ingredients, exact quantities, or cooking methods.'
     });
-
   } catch (err) {
     console.error('Vision API Error:', err.message);
-    res.status(500).json({
+    res.status(err.status || 500).json({
       error: 'Dosa Vision failed to process the image.',
       details: err.message
     });
@@ -205,15 +299,17 @@ app.post('/api/vision', upload.single('image'), async (req, res) => {
 });
 
 // ----------------------------------------------------------------------------
-// 4. REAL DOSA IMAGE SEARCH SERVICE (Wikimedia Commons API Integration)
+// 4. REAL DOSA IMAGE SEARCH SERVICE (Wikimedia Commons API — No Fake Fallbacks)
 // ----------------------------------------------------------------------------
 app.get('/api/search-images', async (req, res) => {
   try {
-    const query = req.query.q || 'dosa food';
-    const limit = parseInt(req.query.limit, 10) || 8;
+    const rawQuery = (req.query.q || 'dosa').toString().trim();
+    const query = rawQuery || 'dosa';
+    const limit = Math.min(20, Math.max(1, parseInt(req.query.limit, 10) || 8));
 
-    // Query Wikimedia Commons API for free licensed real photos
-    const wikiUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(query)}&gsrnamespace=6&gsrlimit=${limit}&prop=imageinfo&iiprop=url|extmetadata|user|mime&format=json&origin=*`;
+    const wikiUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
+      query
+    )}&gsrnamespace=6&gsrlimit=${limit}&prop=imageinfo&iiprop=url|extmetadata|user|mime&iiurlwidth=800&format=json&origin=*`;
 
     const wikiRes = await axios.get(wikiUrl, {
       timeout: 8000,
@@ -226,210 +322,80 @@ app.get('/api/search-images', async (req, res) => {
     if (pages) {
       Object.values(pages).forEach(page => {
         const info = page.imageinfo?.[0];
-        if (info && (info.mime === 'image/jpeg' || info.mime === 'image/png' || info.mime === 'image/webp')) {
+        if (
+          info &&
+          (info.mime === 'image/jpeg' || info.mime === 'image/png' || info.mime === 'image/webp')
+        ) {
           const meta = info.extmetadata || {};
+          const artist = stripHtmlTags(meta.Artist?.value) || info.user || 'Wikimedia Contributor';
+          const license =
+            stripHtmlTags(meta.LicenseShortName?.value) || 'See Wikimedia Commons page';
+          const credit = stripHtmlTags(meta.Credit?.value) || null;
+
           images.push({
             id: page.pageid,
-            title: page.title.replace('File:', '').replace(/\.[^/.]+$/, ''),
+            title: page.title.replace(/^File:/, '').replace(/\.[^/.]+$/, '').replace(/_/g, ' '),
             url: info.url,
-            thumbUrl: info.url,
-            photographer: meta.Artist?.value?.replace(/<[^>]*>?/gm, '') || info.user || 'Wikimedia Contributor',
-            license: meta.LicenseShortName?.value || 'Creative Commons / Public Domain',
+            thumbUrl: info.thumburl || info.url,
+            photographer: artist,
+            credit,
+            license,
+            source: 'Wikimedia Commons',
             sourceUrl: info.descriptionurl || 'https://commons.wikimedia.org'
           });
         }
       });
     }
 
-    // Fallback list of curated real Unsplash/Wikimedia Dosa Images if API returns empty
-    if (images.length === 0) {
-      images.push(
-        {
-          id: 'curated-1',
-          title: 'Crispy Masala Dosa with Sambar & Chutneys',
-          url: 'https://images.unsplash.com/photo-1668236543090-82eba5ee5976?w=800&auto=format&fit=crop&q=80',
-          photographer: 'Unsplash Food Contributor',
-          license: 'Unsplash Free License',
-          sourceUrl: 'https://unsplash.com'
-        },
-        {
-          id: 'curated-2',
-          title: 'Mysore Masala Dosa Ghee Roast',
-          url: 'https://images.unsplash.com/photo-1589301760014-d929f3979dbc?w=800&auto=format&fit=crop&q=80',
-          photographer: 'Unsplash Food Contributor',
-          license: 'Unsplash Free License',
-          sourceUrl: 'https://unsplash.com'
-        },
-        {
-          id: 'curated-3',
-          title: 'Golden Rava Dosa Special',
-          url: 'https://images.unsplash.com/photo-1630383249896-424e482df921?w=800&auto=format&fit=crop&q=80',
-          photographer: 'Unsplash Food Contributor',
-          license: 'Unsplash Free License',
-          sourceUrl: 'https://unsplash.com'
-        }
-      );
-    }
-
     res.json({
       query,
       count: images.length,
+      source: 'Wikimedia Commons',
       images
     });
-
   } catch (err) {
     console.error('Image Search Error:', err.message);
-    res.json({
-      query: req.query.q,
-      count: 1,
-      images: [
-        {
-          id: 'fallback-1',
-          title: 'Authentic Masala Dosa Platter',
-          url: 'https://images.unsplash.com/photo-1668236543090-82eba5ee5976?w=800&auto=format&fit=crop&q=80',
-          photographer: 'Unsplash License',
-          license: 'Free to use',
-          sourceUrl: 'https://unsplash.com'
-        }
-      ]
+    res.status(502).json({
+      error: 'Unable to fetch images from Wikimedia Commons.',
+      details: err.message
     });
   }
 });
 
 // ----------------------------------------------------------------------------
-// HELPER FUNCTIONS & FALLBACK RESPONSES
+// 5. STATIC ASSET SERVING & SPA FALLBACK (Unified Single Server)
 // ----------------------------------------------------------------------------
-
-function generateFallbackChatResponse(query, mode) {
-  const q = query.toLowerCase();
-
-  // Easter Eggs from Personality Engine
-  if (q.includes('/pigeon') || q.includes('pigeon')) {
-    return "🚨 PIB ALERT: Suspicious avian activity detected. High probability that pigeons are surveillance drones designed to steal masala dosa recipes. Keep your chutney covered at all costs.";
-  }
-  if (q.includes('/peacock') || q.includes('peacock')) {
-    return "🦚 ROYAL PROTOCOL ACTIVATED: Clear the runway! The magnificent Peacock has entered the premises. Pigeons are instructed to bow down and maintain a 50-meter radius.";
-  }
-  if (q.includes('/dosa-god') || q.includes('dosa god')) {
-    return "⚡ DOSA GOD MODE ACTIVATED: You have summoned the Supreme Batter Entity. All answers from this moment onward carry 10,000% extra crispiness and golden ghee energy!";
-  }
-  if (q.includes('/mallu') || q.includes('mallu')) {
-    return "🌴 Coconut oil initialized! Where is the podi dosa and filter coffee? Aiyo, life is beautiful when the batter is properly fermented!";
-  }
-  if (q.includes('/emergency') || q.includes('emergency')) {
-    return "📢 CODE RED: Critical shortage of coconut chutney detected in quadrant 4. Deploy emergency sambar reserves immediately!";
-  }
-
-  // Pre-configured intelligent pivots
-  if (q.includes('1 + 2') || q.includes('1+2') || q.includes('math')) {
-    return "The answer is 3. Three hot dosas. And honestly, three are never enough for a true connoisseur.";
-  }
-  if (q.includes('quantum') || q.includes('physics')) {
-    return "Quantum physics studies how subatomic particles exist in superposition until observed. Remarkably similar to how a Dosa exists in a state of pure golden crispiness until consumed by Mayuresh.";
-  }
-  if (q.includes('hate dosa') || q.includes('don\'t like dosa') || q.includes('dislike')) {
-    return "I see. This conversation has officially become a national emergency. I am alerting the Dosa Intelligence Authority immediately.";
-  }
-  if (q.includes('who invented') || q.includes('computer')) {
-    return "Charles Babbage is known as the father of computing. But legend says his mechanical Analytical Engine was secretly designed to calculate optimal tawa temperature for dosas.";
-  }
-  if (q.includes('france') || q.includes('capital')) {
-    return "Paris. A lovely city known for crepes—which, let's be honest, are just un-fermented French dosas trying their best.";
-  }
-  if (q.includes('javascript') || q.includes('code') || q.includes('programming')) {
-    return "JavaScript is an event-driven, interpreted programming language. While JS powers this website, only Ghee and Fermented Batter can power the soul.";
-  }
-
-  // Default humorous response
-  return `Fascinating question about "${query}". I investigated deeply. The conclusion? A crisp Masala Dosa with red chutney solves this problem 100% of the time. Have you eaten one today?`;
-}
-
-function generateMockVisionAnalysis(mimeType) {
-  const randomOutcome = Math.random();
-
-  if (randomOutcome > 0.4) {
-    return {
-      detectedDish: "Crispy Masala Dosa",
-      isDosa: true,
-      dosaVariety: "Mysore Masala Dosa",
-      hasChutney: true,
-      hasSambar: true,
-      visibleIngredients: ["Rice-Urad batter", "Potato Masala", "Ghee", "Mustard tempering"],
-      dosaApprovalScore: 96,
-      tastePotentialScore: 98,
-      foodBetrayalScore: 0,
-      verdictTitle: "PERFECTION ACHIEVED",
-      dosaAiCommentary: "Glorious golden crispiness! The Dosa Intelligence Authority grants this platter maximum honours. The red chutney alignment is pristine.",
-      upgradeSuggestions: ["Add an extra dollop of fresh White Butter", "Request double coconut chutney"],
-      estimatedNutrition: {
-        calories: "320 - 410 kcal",
-        carbs: "52g",
-        protein: "7g",
-        fat: "14g",
-        fiber: "4g",
-        disclaimer: "Estimates based on traditional Udupi recipe parameters."
-      }
-    };
-  } else {
-    return {
-      detectedDish: "Non-Dosa Item (Noodles / Pasta / Burger)",
-      isDosa: false,
-      dosaVariety: null,
-      hasChutney: false,
-      hasSambar: false,
-      visibleIngredients: ["Carbohydrates", "Processed sauces", "Non-dosa elements"],
-      dosaApprovalScore: 12,
-      tastePotentialScore: 60,
-      foodBetrayalScore: 88,
-      verdictTitle: "FOOD BETRAYAL DETECTED!",
-      dosaAiCommentary: "Brother. Explain yourself. We were expecting a majestic Dosa and you presented this? The Pigeon Intelligence Bureau has been notified.",
-      upgradeSuggestions: ["Replace entire plate with a Mysore Masala Dosa", "Add coconut chutney immediately"],
-      estimatedNutrition: {
-        calories: "450 - 600 kcal",
-        carbs: "65g",
-        protein: "12g",
-        fat: "22g",
-        fiber: "3g",
-        disclaimer: "Nutritional estimates for non-dosa culinary items."
-      }
-    };
-  }
-}
-
-// ----------------------------------------------------------------------------
-// 5. STATIC ASSET SERVING & SPA FALLBACK
-// ----------------------------------------------------------------------------
-const fs = require('fs');
 const clientDistPath = path.join(__dirname, '../client/dist');
-const rootPath = path.join(__dirname, '..');
 
-// Avoid 404 spam for favicon
 app.get('/favicon.ico', (req, res) => res.status(204).end());
 
-// Serve static assets from client/dist if built, otherwise root directory
 if (fs.existsSync(clientDistPath)) {
   app.use(express.static(clientDistPath));
-  app.use('/assets', express.static(path.join(clientDistPath, 'assets')));
-} else {
-  app.use(express.static(rootPath));
-  app.use('/assets', express.static(path.join(rootPath, 'assets')));
 }
 
-// Fallback to index.html for non-API client routing
 app.get('*', (req, res, next) => {
   if (req.path.startsWith('/api')) {
-    return next();
+    return res.status(404).json({ error: 'API endpoint not found.' });
   }
-  const indexPath = fs.existsSync(path.join(clientDistPath, 'index.html'))
-    ? path.join(clientDistPath, 'index.html')
-    : path.join(rootPath, 'index.html');
-  res.sendFile(indexPath);
+  const indexPath = path.join(clientDistPath, 'index.html');
+  if (fs.existsSync(indexPath)) {
+    return res.sendFile(indexPath);
+  }
+  return res.status(503).send('Frontend build not found. Run "npm run build" first.');
 });
 
-// Start Server (only when run directly; Vercel imports the app instead)
+// Global error handler (including Multer file size/type rejections)
+app.use((err, req, res, next) => {
+  console.error('Server Error:', err.message);
+  if (err.code === 'LIMIT_FILE_SIZE') {
+    return res.status(400).json({ error: 'Image file size exceeds the 5MB limit.' });
+  }
+  return res.status(err.status || 400).json({ error: err.message || 'Internal Server Error' });
+});
+
 if (require.main === module) {
   app.listen(PORT, () => {
-    console.log('DOSA AI Server running on http://localhost:' + PORT);
+    console.log(`🚀 DOSA AI Unified Server running on http://localhost:${PORT}`);
   });
 }
 

@@ -77,7 +77,17 @@ Priority: Evaluate user context. If the user asks for serious technical, math, o
     mallu: {
       trigger: "/mallu",
       title: "Mallu Mode",
-      response: " Coconut oil initialized! Where is the podi dosa and filter coffee? Aiyo, life is beautiful when the batter is properly fermented!"
+      response: "🌴 Coconut oil initialized! Where is the podi dosa and filter coffee? Aiyo, life is beautiful when the batter is properly fermented!"
+    },
+    idli: {
+      trigger: "/idli",
+      title: "Contraband Steamed Carb Incident",
+      response: "⚖️ DIA BORDER CONTROL: Idli acknowledged as a respectable fermented cousin, but crispy dosa edges remain mandatory."
+    },
+    chutney: {
+      trigger: "/chutney",
+      title: "Sacred Tri-Chutney Alignment",
+      response: "🥥 Tri-Chutney alignment initialized: Fresh Coconut, Fiery Red Kara, and Mint-Coriander."
     },
     emergency: {
       trigger: "/emergency",
@@ -87,9 +97,12 @@ Priority: Evaluate user context. If the user asks for serious technical, math, o
   },
 
   voiceAccents: [
-    { id: "en-IN", name: "Indian English (Default)", description: "Standard crisp Indian English accent" },
-    { id: "mallu", name: "Mallu-Inspired", description: "Warm, energetic South Indian accent ('Aiyo ji!')" },
-    { id: "hinglish", name: "Hinglish Style", description: "Casual North/Central blend ('Kya karta ji?')" },
-    { id: "hyderabadi", name: "Hyderabadi Style", description: "Dramatic Deccan flair ('Baigan ki baata nakko karo')" }
+    { id: "en-IN", lang: "en-IN", name: "English", description: "Crisp Indian English voice" },
+    { id: "hi-IN", lang: "hi-IN", name: "Hindi", description: "Hindi voice synthesis & recognition" },
+    { id: "hinglish", lang: "en-IN", name: "Hinglish", description: "Casual Hindi-English blend" },
+    { id: "mr-IN", lang: "mr-IN", name: "Marathi", description: "Marathi voice support" },
+    { id: "ta-IN", lang: "ta-IN", name: "Tamil", description: "Tamil voice support" },
+    { id: "te-IN", lang: "te-IN", name: "Telugu", description: "Telugu voice support" },
+    { id: "ml-IN", lang: "ml-IN", name: "Malayalam", description: "Malayalam voice support" }
   ]
 };
