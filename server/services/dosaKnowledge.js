@@ -90,9 +90,16 @@ const SECRET_EASTER_EGGS = {
   }
 };
 
-function buildSystemPrompt(mode = 'adaptive') {
+function buildSystemPrompt(mode = 'adaptive', options = {}) {
   const modifier = MODE_MODIFIERS[mode] || MODE_MODIFIERS.adaptive;
-  return `${SYSTEM_PROMPT_BASE}\n\n${modifier}`;
+  const voiceGuidance = options.voiceMode
+    ? `\n\nVOICE CONVERSATION DELIVERY:
+You are speaking aloud in a live two-way voice conversation.
+- Write naturally as spoken dialogue with warmth, rhythm, and personality—never sound like a robotic announcement.
+- Keep sentences crisp and conversational so they sound great when spoken aloud.
+- Avoid Markdown tables, raw URLs, excessive bullet lists, or code blocks unless the user explicitly asks for code.`
+    : '';
+  return `${SYSTEM_PROMPT_BASE}\n\n${modifier}${voiceGuidance}`;
 }
 
 function matchSecretEasterEgg(text) {

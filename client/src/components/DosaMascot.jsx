@@ -3,20 +3,26 @@ import React, { useEffect, useRef, useState } from 'react';
 const MOUTH_PATHS = {
   idle: 'M 72 136 Q 100 152 128 136',
   listening: 'M 80 140 Q 100 148 120 140',
+  processing: 'M 82 142 Q 100 142 118 142',
   thinking: 'M 78 142 Q 100 140 122 142',
   speaking: 'M 76 135 Q 100 158 124 135',
   excited: 'M 66 133 Q 100 166 134 133',
   offended: 'M 72 150 Q 100 132 128 150',
+  interrupted: 'M 86 144 Q 100 136 114 144',
+  error: 'M 74 150 Q 100 134 126 150',
   celebrating: 'M 66 132 Q 100 168 134 132',
 };
 
 const MOOD_LABELS = {
   idle: 'Crisp & Ready',
   listening: 'Listening Closely',
+  processing: 'Processing Speech',
   thinking: 'Fermenting Answer',
-  speaking: 'Serving Wisdom',
+  speaking: 'Speaking Aloud',
   excited: 'Extra Ghee Energy',
   offended: 'Culinary Alert',
+  interrupted: 'Interrupted — Listening',
+  error: 'Attention Needed',
   celebrating: 'Golden Approval',
 };
 
@@ -62,20 +68,23 @@ export default function DosaMascot({
   }, [interactive]);
 
   useEffect(() => {
+    let timeoutId = null;
     const blinkInterval = setInterval(() => {
       setIsBlinking(true);
-      const t = setTimeout(() => setIsBlinking(false), 150);
-      return () => clearTimeout(t);
+      timeoutId = setTimeout(() => setIsBlinking(false), 150);
     }, 3900);
-    return () => clearInterval(blinkInterval);
+    return () => {
+      clearInterval(blinkInterval);
+      if (timeoutId) clearTimeout(timeoutId);
+    };
   }, []);
 
-  const auraColor =
-    activeMood === 'offended'
-      ? 'rgba(255, 107, 53, 0.35)'
-      : activeMood === 'celebrating' || activeMood === 'excited'
-      ? 'rgba(232, 185, 96, 0.4)'
-      : 'rgba(212, 168, 83, 0.22)';
+  const isAlertMood = activeMood === 'offended' || activeMood === 'error';
+  const auraColor = isAlertMood
+    ? 'rgba(255, 107, 53, 0.36)'
+    : activeMood === 'celebrating' || activeMood === 'excited' || activeMood === 'speaking'
+    ? 'rgba(232, 185, 96, 0.4)'
+    : 'rgba(212, 168, 83, 0.22)';
 
   return (
     <div
@@ -106,19 +115,17 @@ export default function DosaMascot({
             </linearGradient>
           </defs>
 
-          {/* Subtle ambient halo */}
           <circle
             cx="100"
             cy="108"
             r="88"
             fill="none"
-            stroke={activeMood === 'offended' ? '#FF6B35' : '#D4A853'}
-            strokeOpacity="0.22"
-            strokeWidth="2"
-            strokeDasharray={activeMood === 'listening' ? '6 5' : 'none'}
+            stroke={isAlertMood ? '#FF6B35' : '#D4A853'}
+            strokeOpacity={activeMood === 'speaking' || activeMood === 'listening' ? '0.45' : '0.22'}
+            strokeWidth={activeMood === 'speaking' ? '3' : '2'}
+            strokeDasharray={activeMood === 'listening' || activeMood === 'interrupted' ? '6 5' : 'none'}
           />
 
-          {/* Signature Golden Dosa Silhouette */}
           <ellipse
             cx="100"
             cy="110"
@@ -129,7 +136,6 @@ export default function DosaMascot({
             strokeWidth="2.5"
           />
 
-          {/* Crispy Tawa Roast Arcs */}
           <path
             d="M 38 74 Q 72 90 104 76 Q 134 64 162 92"
             stroke="#8B5A1B"
@@ -155,43 +161,40 @@ export default function DosaMascot({
             strokeLinecap="round"
           />
 
-          {/* Warm Ghee / Chutney Cheek Glow */}
           <circle
             cx="50"
             cy="116"
             r="10"
-            fill={activeMood === 'offended' ? '#FF4D2D' : '#FF6B35'}
+            fill={isAlertMood ? '#FF4D2D' : '#FF6B35'}
             opacity={activeMood === 'celebrating' || activeMood === 'excited' ? '0.45' : '0.26'}
           />
           <circle
             cx="150"
             cy="116"
             r="10"
-            fill={activeMood === 'offended' ? '#FF4D2D' : '#FF6B35'}
+            fill={isAlertMood ? '#FF4D2D' : '#FF6B35'}
             opacity={activeMood === 'celebrating' || activeMood === 'excited' ? '0.45' : '0.26'}
           />
 
-          {/* Eyebrows for expressive states */}
-          {activeMood === 'offended' && (
+          {isAlertMood && (
             <g stroke="#4E2B07" strokeWidth="3.5" strokeLinecap="round">
               <line x1="58" y1="64" x2="86" y2="73" />
               <line x1="142" y1="64" x2="114" y2="73" />
             </g>
           )}
-          {(activeMood === 'excited' || activeMood === 'celebrating') && (
+          {(activeMood === 'excited' || activeMood === 'celebrating' || activeMood === 'interrupted') && (
             <g stroke="#6B4211" strokeWidth="3" strokeLinecap="round">
               <path d="M 58 67 Q 72 58 86 67" fill="none" />
               <path d="M 114 67 Q 128 58 142 67" fill="none" />
             </g>
           )}
-          {activeMood === 'thinking' && (
+          {(activeMood === 'thinking' || activeMood === 'processing') && (
             <g stroke="#6B4211" strokeWidth="3" strokeLinecap="round">
               <path d="M 58 68 Q 72 62 86 68" fill="none" />
               <line x1="114" y1="64" x2="142" y2="67" />
             </g>
           )}
 
-          {/* Eyes */}
           <g>
             <circle cx="72" cy="90" r="15" fill="#FFF8EC" stroke="#7B5215" strokeWidth="2" />
             <circle cx="128" cy="90" r="15" fill="#FFF8EC" stroke="#7B5215" strokeWidth="2" />
@@ -209,26 +212,26 @@ export default function DosaMascot({
             ) : (
               <>
                 <circle
-                  cx={72 + (activeMood === 'thinking' ? 2 : eyeOffset.x)}
-                  cy={90 + (activeMood === 'thinking' ? -4 : eyeOffset.y)}
-                  r={activeMood === 'listening' ? 7.5 : 6.5}
+                  cx={72 + (activeMood === 'thinking' || activeMood === 'processing' ? 2 : eyeOffset.x)}
+                  cy={90 + (activeMood === 'thinking' || activeMood === 'processing' ? -4 : eyeOffset.y)}
+                  r={activeMood === 'listening' || activeMood === 'interrupted' ? 7.8 : 6.5}
                   fill="#1D1A16"
                 />
                 <circle
-                  cx={128 + (activeMood === 'thinking' ? 2 : eyeOffset.x)}
-                  cy={90 + (activeMood === 'thinking' ? -4 : eyeOffset.y)}
-                  r={activeMood === 'listening' ? 7.5 : 6.5}
+                  cx={128 + (activeMood === 'thinking' || activeMood === 'processing' ? 2 : eyeOffset.x)}
+                  cy={90 + (activeMood === 'thinking' || activeMood === 'processing' ? -4 : eyeOffset.y)}
+                  r={activeMood === 'listening' || activeMood === 'interrupted' ? 7.8 : 6.5}
                   fill="#1D1A16"
                 />
                 <circle
-                  cx={74 + (activeMood === 'thinking' ? 2 : eyeOffset.x)}
-                  cy={87 + (activeMood === 'thinking' ? -4 : eyeOffset.y)}
+                  cx={74 + (activeMood === 'thinking' || activeMood === 'processing' ? 2 : eyeOffset.x)}
+                  cy={87 + (activeMood === 'thinking' || activeMood === 'processing' ? -4 : eyeOffset.y)}
                   r="2.2"
                   fill="#FFFFFF"
                 />
                 <circle
-                  cx={130 + (activeMood === 'thinking' ? 2 : eyeOffset.x)}
-                  cy={87 + (activeMood === 'thinking' ? -4 : eyeOffset.y)}
+                  cx={130 + (activeMood === 'thinking' || activeMood === 'processing' ? 2 : eyeOffset.x)}
+                  cy={87 + (activeMood === 'thinking' || activeMood === 'processing' ? -4 : eyeOffset.y)}
                   r="2.2"
                   fill="#FFFFFF"
                 />
@@ -236,17 +239,15 @@ export default function DosaMascot({
             )}
           </g>
 
-          {/* Mouth */}
           <path
             d={MOUTH_PATHS[activeMood] || MOUTH_PATHS.idle}
-            fill={activeMood === 'speaking' ? 'rgba(139, 64, 15, 0.22)' : 'none'}
+            fill={activeMood === 'speaking' ? 'rgba(139, 64, 15, 0.25)' : 'none'}
             stroke="#5D360C"
             strokeWidth="3.8"
             strokeLinecap="round"
           />
 
-          {/* Thinking Dots */}
-          {activeMood === 'thinking' && (
+          {(activeMood === 'thinking' || activeMood === 'processing') && (
             <g fill="#F0C875">
               <circle cx="84" cy="20" r="3" className="steam-dot d1" />
               <circle cx="100" cy="14" r="3.8" className="steam-dot d2" />
@@ -254,7 +255,6 @@ export default function DosaMascot({
             </g>
           )}
 
-          {/* Celebrating / Excited Golden Sparks */}
           {(activeMood === 'celebrating' || activeMood === 'excited') && (
             <g stroke="#FFD88A" strokeWidth="2.2" strokeLinecap="round">
               <line x1="34" y1="42" x2="42" y2="50" />

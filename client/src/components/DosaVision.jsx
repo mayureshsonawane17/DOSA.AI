@@ -117,7 +117,7 @@ export default function DosaVision({ apiStatus }) {
           <AlertTriangle size={18} />
           <div>
             <strong>Configuration Required:</strong> Live Dosa Vision analysis requires{' '}
-            <code>ANTHROPIC_API_KEY</code> in <code>.env</code> or <code>server/.env</code>.
+            <code>GEMINI_API_KEY</code> in <code>.env</code> or <code>server/.env</code>.
           </div>
         </div>
       )}

@@ -3,8 +3,8 @@
  * Author: Mayuresh
  *
  * Unified single-server backend handling:
- * - Anthropic Claude AI chat (standard & SSE streaming)
- * - Dosa Vision food photo analysis
+ * - Google Gemini AI chat (standard & SSE streaming)
+ * - Dosa Vision multimodal food photo analysis
  * - Real Wikimedia Commons dosa image search
  * - Serving the built React frontend (client/dist)
  */
@@ -16,7 +16,7 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const axios = require('axios');
-const { Anthropic } = require('@anthropic-ai/sdk');
+const { GoogleGenAI } = require('@google/genai');
 const { buildSystemPrompt, matchSecretEasterEgg } = require('./services/dosaKnowledge');
 
 dotenv.config();
@@ -24,7 +24,10 @@ dotenv.config({ path: path.join(__dirname, '../.env') });
 
 const app = express();
 const PORT = process.env.PORT || 3001;
-const CLAUDE_MODEL = process.env.ANTHROPIC_MODEL || 'claude-3-5-sonnet-20241022';
+const GEMINI_CHAT_MODEL =
+  process.env.GEMINI_CHAT_MODEL || process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+const GEMINI_VISION_MODEL =
+  process.env.GEMINI_VISION_MODEL || process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 
 // Middleware
 app.use(cors());
@@ -44,29 +47,40 @@ const upload = multer({
   }
 });
 
-// Initialize Anthropic client only when a real key is provided
+// Initialize Google Gemini client only when a real key is configured
 function getConfiguredApiKey() {
-  const key = (process.env.ANTHROPIC_API_KEY || '').trim();
-  if (!key || key === 'your_key_here' || key === 'your_anthropic_api_key_here') {
+  const key = (process.env.GEMINI_API_KEY || '').trim();
+  if (!key || key === 'your_key_here' || key === 'your_gemini_api_key_here') {
+    return null;
+  }
+  return key;
+}
+
+function getConfiguredCloudTtsKey() {
+  const key = (process.env.GOOGLE_TTS_API_KEY || '').trim();
+  if (!key || key === 'your_google_tts_api_key_here') {
     return null;
   }
   return key;
 }
 
 const apiKey = getConfiguredApiKey();
-let anthropic = null;
+const cloudTtsKey = getConfiguredCloudTtsKey();
+let gemini = null;
 if (apiKey) {
-  anthropic = new Anthropic({ apiKey });
+  gemini = new GoogleGenAI({ apiKey });
 } else {
-  console.warn('⚠️  ANTHROPIC_API_KEY is not configured. Live Claude Chat and Dosa Vision will return configuration errors until set.');
+  console.warn(
+    '⚠️  GEMINI_API_KEY is not configured. Live Gemini AI Chat and Dosa Vision will return configuration errors until set.'
+  );
 }
 
 function buildMissingKeyPayload(featureName) {
   return {
-    error: `Anthropic API key is not configured for ${featureName}.`,
+    error: `Gemini API key is not configured for ${featureName}.`,
     code: 'MISSING_API_KEY',
-    requiredEnvVar: 'ANTHROPIC_API_KEY',
-    instructions: 'Add ANTHROPIC_API_KEY=sk-ant-... to .env or server/.env and restart the server.',
+    requiredEnvVar: 'GEMINI_API_KEY',
+    instructions: 'Add GEMINI_API_KEY=your_gemini_api_key to .env or server/.env and restart the server.',
     hasApiKey: false
   };
 }
@@ -79,24 +93,27 @@ function stripHtmlTags(str = '') {
 // 1. HEALTH CHECK & SYSTEM STATUS
 // ----------------------------------------------------------------------------
 app.get('/api/status', (req, res) => {
-  const configured = Boolean(anthropic);
+  const configured = Boolean(gemini);
   res.json({
     status: 'online',
     appName: 'DOSA AI',
     founder: 'Mayuresh',
+    provider: 'Google Gemini',
     hasApiKey: configured,
-    model: configured ? CLAUDE_MODEL : null,
-    missingEnvVars: configured ? [] : ['ANTHROPIC_API_KEY'],
+    hasCloudTts: Boolean(cloudTtsKey),
+    model: configured ? GEMINI_CHAT_MODEL : null,
+    visionModel: configured ? GEMINI_VISION_MODEL : null,
+    missingEnvVars: configured ? [] : ['GEMINI_API_KEY'],
     timestamp: new Date().toISOString()
   });
 });
 
 // ----------------------------------------------------------------------------
-// 2. CONVERSATIONAL AI CHAT (Anthropic Claude + SSE Streaming + Secret Commands)
+// 2. CONVERSATIONAL AI CHAT (Google Gemini + SSE Streaming + Secret Commands)
 // ----------------------------------------------------------------------------
 app.post('/api/chat', async (req, res) => {
   try {
-    const { messages, mode = 'adaptive', stream = false } = req.body;
+    const { messages, mode = 'adaptive', stream = false, voiceMode = false } = req.body;
 
     if (!messages || !Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({ error: 'Invalid messages array provided.' });
@@ -137,71 +154,87 @@ app.post('/api/chat', async (req, res) => {
       });
     }
 
-    // Do NOT silently fake AI responses when ANTHROPIC_API_KEY is missing
-    if (!anthropic) {
+    // Do NOT silently fake AI responses when GEMINI_API_KEY is missing
+    if (!gemini) {
       return res.status(503).json(buildMissingKeyPayload('AI Chat'));
     }
 
-    const systemPrompt = buildSystemPrompt(validMode);
-    const formattedMessages = messages.map(m => ({
-      role: m.role === 'assistant' ? 'assistant' : 'user',
-      content: String(m.content || '')
-    }));
+    const systemInstruction = buildSystemPrompt(validMode, { voiceMode: Boolean(voiceMode) });
+    const contents = messages
+      .filter(m => m && typeof m.content === 'string' && m.content.trim().length > 0)
+      .map(m => ({
+        role: m.role === 'assistant' || m.role === 'model' ? 'model' : 'user',
+        parts: [{ text: m.content }]
+      }));
+
+    if (contents.length === 0) {
+      return res.status(400).json({ error: 'Messages must contain non-empty content.' });
+    }
 
     if (stream) {
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
       res.setHeader('Connection', 'keep-alive');
 
-      const claudeStream = anthropic.messages.stream({
-        model: CLAUDE_MODEL,
-        max_tokens: 1200,
-        system: systemPrompt,
-        messages: formattedMessages
+      let clientClosed = false;
+      req.on('close', () => {
+        clientClosed = true;
       });
 
-      claudeStream.on('text', textChunk => {
-        res.write(`data: ${JSON.stringify({ text: textChunk })}\n\n`);
+      const responseStream = await gemini.models.generateContentStream({
+        model: GEMINI_CHAT_MODEL,
+        contents,
+        config: {
+          systemInstruction,
+          maxOutputTokens: 1200
+        }
       });
 
-      claudeStream.on('error', err => {
-        console.error('Chat Stream Error:', err.message);
-        res.write(`data: ${JSON.stringify({ error: err.message })}\n\n`);
+      for await (const chunk of responseStream) {
+        if (clientClosed) break;
+        const textChunk = chunk.text;
+        if (textChunk) {
+          res.write(`data: ${JSON.stringify({ text: textChunk })}\n\n`);
+        }
+      }
+
+      if (!clientClosed) {
+        res.write(`data: ${JSON.stringify({ done: true, mode: validMode })}\n\n`);
         res.end();
-      });
-
-      await claudeStream.finalMessage();
-      res.write(`data: ${JSON.stringify({ done: true, mode: validMode })}\n\n`);
-      return res.end();
+      }
+      return;
     }
 
-    const response = await anthropic.messages.create({
-      model: CLAUDE_MODEL,
-      max_tokens: 1200,
-      system: systemPrompt,
-      messages: formattedMessages
+    const response = await gemini.models.generateContent({
+      model: GEMINI_CHAT_MODEL,
+      contents,
+      config: {
+        systemInstruction,
+        maxOutputTokens: 1200
+      }
     });
 
-    const assistantText = response.content[0]?.text || '';
+    const assistantText = response.text || '';
     res.json({
       response: assistantText,
       mode: validMode
     });
   } catch (err) {
-    console.error('Chat API Error:', err.message);
+    console.error('Gemini Chat API Error:', err.message);
     if (!res.headersSent) {
       res.status(err.status || 500).json({
-        error: 'Failed to generate AI response.',
+        error: 'Failed to generate Gemini AI response.',
         details: err.message
       });
     } else {
+      res.write(`data: ${JSON.stringify({ error: err.message })}\n\n`);
       res.end();
     }
   }
 });
 
 // ----------------------------------------------------------------------------
-// 3. DOSA VISION - HONEST FOOD RECOGNITION & ANALYSIS
+// 3. DOSA VISION - GEMINI MULTIMODAL FOOD RECOGNITION & ANALYSIS
 // ----------------------------------------------------------------------------
 app.post('/api/vision', upload.single('image'), async (req, res) => {
   try {
@@ -209,7 +242,7 @@ app.post('/api/vision', upload.single('image'), async (req, res) => {
       return res.status(400).json({ error: 'No image file uploaded.' });
     }
 
-    if (!anthropic) {
+    if (!gemini) {
       return res.status(503).json(buildMissingKeyPayload('Dosa Vision'));
     }
 
@@ -223,7 +256,7 @@ STRICT HONESTY RULES:
 - NEVER claim to taste food through a photograph, and NEVER claim to know hidden ingredients, exact quantities, or unseen cooking methods.
 - Present Dosa Approval Score, Taste Potential Score, and Food Betrayal Score explicitly as lighthearted entertainment/opinion scores, NOT scientific or nutritional measurements.
 
-Return ONLY valid JSON (no markdown code fences) with these exact keys:
+Return ONLY valid JSON with these exact keys:
 {
   "detectedDish": "Likely dish name (or 'Unclear / Non-food image' if ambiguous)",
   "confidenceNote": "Brief note on visual certainty or ambiguity",
@@ -233,9 +266,9 @@ Return ONLY valid JSON (no markdown code fences) with these exact keys:
   "hasSambar": true or false,
   "visibleIngredients": ["only clearly visible ingredients/components"],
   "accompaniments": ["visible sides/chutneys/drinks, or empty array"],
-  "dosaApprovalScore": integer 0-100 (entertainment opinion score),
-  "tastePotentialScore": integer 0-100 (entertainment opinion score),
-  "foodBetrayalScore": integer 0-100 (entertainment opinion score; higher if non-dosa),
+  "dosaApprovalScore": integer 0-100,
+  "tastePotentialScore": integer 0-100,
+  "foodBetrayalScore": integer 0-100,
   "verdictTitle": "Short witty headline",
   "dosaAiCommentary": "Playful, honest Dosa AI commentary grounded only in what is visible",
   "upgradeSuggestions": ["practical or playful serving suggestions"],
@@ -243,31 +276,29 @@ Return ONLY valid JSON (no markdown code fences) with these exact keys:
   "scoreDisclaimer": "All scores are subjective entertainment ratings, not scientific measurements."
 }`;
 
-    const response = await anthropic.messages.create({
-      model: CLAUDE_MODEL,
-      max_tokens: 1200,
-      messages: [
+    const response = await gemini.models.generateContent({
+      model: GEMINI_VISION_MODEL,
+      contents: [
         {
           role: 'user',
-          content: [
+          parts: [
+            { text: visionPrompt },
             {
-              type: 'image',
-              source: {
-                type: 'base64',
-                media_type: mimeType,
+              inlineData: {
+                mimeType,
                 data: base64Image
               }
-            },
-            {
-              type: 'text',
-              text: visionPrompt
             }
           ]
         }
-      ]
+      ],
+      config: {
+        responseMimeType: 'application/json',
+        maxOutputTokens: 1200
+      }
     });
 
-    const text = response.content[0]?.text || '';
+    const text = response.text || '';
     const cleanJson = text.replace(/```json/gi, '').replace(/```/g, '').trim();
 
     let parsedData;
@@ -290,7 +321,7 @@ Return ONLY valid JSON (no markdown code fences) with these exact keys:
         'Visual inspection cannot measure taste, hidden ingredients, exact quantities, or cooking methods.'
     });
   } catch (err) {
-    console.error('Vision API Error:', err.message);
+    console.error('Gemini Vision API Error:', err.message);
     res.status(err.status || 500).json({
       error: 'Dosa Vision failed to process the image.',
       details: err.message
@@ -363,7 +394,58 @@ app.get('/api/search-images', async (req, res) => {
 });
 
 // ----------------------------------------------------------------------------
-// 5. STATIC ASSET SERVING & SPA FALLBACK (Unified Single Server)
+// 5. OPTIONAL GOOGLE CLOUD TEXT-TO-SPEECH (When GOOGLE_TTS_API_KEY is set)
+// ----------------------------------------------------------------------------
+app.post('/api/tts', async (req, res) => {
+  try {
+    if (!cloudTtsKey) {
+      return res.status(503).json({
+        error: 'Google Cloud Text-to-Speech API key is not configured.',
+        code: 'MISSING_CLOUD_TTS_KEY',
+        requiredEnvVar: 'GOOGLE_TTS_API_KEY',
+        instructions: 'Set GOOGLE_TTS_API_KEY in .env or use Browser SpeechSynthesis fallback.'
+      });
+    }
+
+    const { text, languageCode = 'en-IN', speakingRate = 1.0, pitch = 0 } = req.body;
+    const cleanText = String(text || '').trim();
+    if (!cleanText) {
+      return res.status(400).json({ error: 'Text is required for speech synthesis.' });
+    }
+
+    const ttsRes = await axios.post(
+      `https://texttospeech.googleapis.com/v1/text:synthesize?key=${encodeURIComponent(cloudTtsKey)}`,
+      {
+        input: { text: cleanText.slice(0, 4500) },
+        voice: {
+          languageCode,
+          ssmlGender: 'NEUTRAL'
+        },
+        audioConfig: {
+          audioEncoding: 'MP3',
+          speakingRate: Math.min(1.5, Math.max(0.7, Number(speakingRate) || 1.0)),
+          pitch: Math.min(6, Math.max(-6, Number(pitch) || 0))
+        }
+      },
+      { timeout: 10000 }
+    );
+
+    res.json({
+      audioContent: ttsRes.data?.audioContent || null,
+      mimeType: 'audio/mp3',
+      provider: 'Google Cloud Text-to-Speech'
+    });
+  } catch (err) {
+    console.error('Cloud TTS Error:', err.message);
+    res.status(err.response?.status || 502).json({
+      error: 'Cloud Text-to-Speech synthesis failed.',
+      details: err.response?.data?.error?.message || err.message
+    });
+  }
+});
+
+// ----------------------------------------------------------------------------
+// 6. STATIC ASSET SERVING & SPA FALLBACK (Unified Single Server)
 // ----------------------------------------------------------------------------
 const clientDistPath = path.join(__dirname, '../client/dist');
 
@@ -373,7 +455,7 @@ if (fs.existsSync(clientDistPath)) {
   app.use(express.static(clientDistPath));
 }
 
-app.get('*', (req, res, next) => {
+app.get('*', (req, res) => {
   if (req.path.startsWith('/api')) {
     return res.status(404).json({ error: 'API endpoint not found.' });
   }

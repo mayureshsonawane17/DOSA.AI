@@ -17,6 +17,7 @@ import {
 import { PERSONALITY_CONFIG } from '../data/personality';
 import DosaMascot from './DosaMascot';
 import MarkdownRenderer from './MarkdownRenderer';
+import { getVoiceProsody, splitIntoSpeechChunks } from '../utils/speechUtils';
 
 const STORAGE_KEY = 'dosa_ai_conversations_v1';
 const MODE_STORAGE_KEY = 'dosa_ai_active_mode_v1';
@@ -358,20 +359,36 @@ export default function ChatInterface({ apiStatus, onEasterEgg }) {
       return;
     }
     window.speechSynthesis.cancel();
-    const cleanText = msg.content.replace(/```[\s\S]*?```/g, 'code block').replace(/[*#_`]/g, '');
-    const utterance = new SpeechSynthesisUtterance(cleanText);
-    utterance.lang = 'en-IN';
-    utterance.onend = () => {
-      setSpeakingMsgId(null);
-      setMascotMood('idle');
-    };
-    utterance.onerror = () => {
-      setSpeakingMsgId(null);
-      setMascotMood('idle');
-    };
+    const chunks = splitIntoSpeechChunks(msg.content, 175);
+    if (chunks.length === 0) return;
+
+    const prosody = getVoiceProsody(activeMode, 1.0);
+    let idx = 0;
     setSpeakingMsgId(msg.id);
     setMascotMood('speaking');
-    window.speechSynthesis.speak(utterance);
+
+    const speakNext = () => {
+      if (idx >= chunks.length) {
+        setSpeakingMsgId(null);
+        setMascotMood('idle');
+        return;
+      }
+      const utterance = new SpeechSynthesisUtterance(chunks[idx]);
+      utterance.lang = 'en-IN';
+      utterance.rate = prosody.rate;
+      utterance.pitch = prosody.pitch;
+      utterance.onend = () => {
+        idx += 1;
+        speakNext();
+      };
+      utterance.onerror = () => {
+        setSpeakingMsgId(null);
+        setMascotMood('idle');
+      };
+      window.speechSynthesis.speak(utterance);
+    };
+
+    speakNext();
   };
 
   const toggleVoiceInput = () => {
@@ -532,9 +549,9 @@ export default function ChatInterface({ apiStatus, onEasterEgg }) {
           <div className="config-banner" role="alert">
             <AlertTriangle size={18} />
             <div>
-              <strong>Configuration Required:</strong> <code>ANTHROPIC_API_KEY</code> is not set in{' '}
-              <code>.env</code> or <code>server/.env</code>. Live Claude AI responses are disabled
-              until configured.
+              <strong>Configuration Required:</strong> <code>GEMINI_API_KEY</code> is not set in{' '}
+              <code>.env</code> or <code>server/.env</code>. Live Google Gemini AI responses are
+              disabled until configured.
             </div>
           </div>
         )}
